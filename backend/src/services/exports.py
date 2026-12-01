@@ -20,7 +20,9 @@ def download(run_id):
         path = ARTIFACTS / run.artifact
         if not path.is_file():
             raise HTTPException(409, "找不到导出产物，请创建新的计算单。")
-        return FileResponse(path, media_type="text/csv; charset=utf-8", filename=f"{run_id}-analysis.csv")
+        kind = (run.result or {}).get("kind")
+        stem = "blind-audit" if kind == "blind_evaluation" else "analysis"
+        return FileResponse(path, media_type="text/csv; charset=utf-8", filename=f"{run_id}-{stem}.csv")
 
 
 def signed_download(run_id):

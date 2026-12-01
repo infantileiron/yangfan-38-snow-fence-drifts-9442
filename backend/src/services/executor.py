@@ -5,13 +5,20 @@ from datetime import timedelta
 
 from sqlalchemy import and_, or_, select, update
 
-from src.business.algorithm import analyze
+from src.business.evaluation import (
+    PreBlindFailure,
+    evaluate_blind,
+    prepare_evaluation,
+    publish_forecast,
+    blind_only_result,
+)
 from src.business.profile import PROFILE
 from src.config.settings import ARTIFACTS, Session
 from src.constants.workflow import Stage
 from src.models.base import new_id, utcnow
 from src.models.dataset import Dataset
 from src.models.run import Run
+from src.services import batches
 from src.services.audit import record
 from src.services.exports import result_keys
 from src.utils.csv_data import render_csv
@@ -19,6 +26,11 @@ from src.utils.csv_data import render_csv
 log = logging.getLogger(__name__)
 LEASE = timedelta(minutes=10)
 MAX_ATTEMPTS = 3
+
+BLIND_AUDIT_KEYS = [
+    "sample_id", "transect", "along_fence_m", "downwind_m", "depth_cm",
+    "pred_mean_cm", "p95_low_cm", "p95_high_cm", "abs_error_cm", "within_95_interval",
+]
 
 
 def claim():
@@ -29,7 +41,7 @@ def claim():
         exhausted = db.scalars(select(Run).where(stale, Run.attempts >= MAX_ATTEMPTS).with_for_update(skip_locked=True))
         for run in exhausted:
             run.status = Stage.FAILED.value
-            run.error = "后台任务多次中断。请提交新的计算单。"
+            run.error = "后台任务多次中断。盲测读数已取的计算单可通过恢复接口续评原方案，或联系值班员。"
             run.finished_at = utcnow()
             record(db, "worker", "run_failed", run.id)
         run = db.scalar(
@@ -43,7 +55,7 @@ def claim():
         run.started_at = utcnow()
         run.attempts += 1
         dataset = db.get(Dataset, run.dataset_id)
-        return run.id, run.lease, run.parameter, dataset.rows
+        return run.id, run.lease, run.parameter, dataset.rows, run.scheme
 
 
 def verify_result(result):
@@ -61,31 +73,69 @@ def verify_result(result):
     return result
 
 
+def _write_artifact(artifact: str, text: str):
+    path = ARTIFACTS / artifact
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(text, encoding="utf-8")
+    temporary.replace(path)
+    return path
+
+
 def execute(job):
-    run_id, lease, parameter, rows = job
+    run_id, lease, parameter, rows, scheme_key = job
     artifact = None
-    result = None
-    error = None
     try:
-        result = verify_result(analyze(rows, parameter))
-        artifact = f"{run_id}-{lease}.csv"
-        path = ARTIFACTS / artifact
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text("\ufeff" + render_csv(result["rows"], result_keys(), protect=True), encoding="utf-8")
-        temporary.replace(path)
-    except ValueError as exc:
-        error = str(exc)
+        # 阶段一：口径校验 + 仅用拟合样线建模（不读取盲测读数）。
+        try:
+            prepared = prepare_evaluation(rows, parameter, scheme_key)
+        except PreBlindFailure as exc:
+            message = str(exc) or "输入口径或拟合条件不成立。"
+            log.info("Run %s 在读盲测读数前失败：%s", run_id, message)
+            batches.fail_before_read(run_id, lease, message)
+            return
+
+        # 提交点：此后盲测读数将被消费，批次进入 opened，只能恢复原方案。
+        if not batches.mark_blind_opened(run_id, lease):
+            log.warning("Run %s 租约已失效，放弃本次执行。", run_id)
+            return
+
+        # 阶段二：读取盲测读数、裁决门槛。未过线也是完整评测结果。
+        try:
+            gate, blind_rows = evaluate_blind(prepared)
+            if gate["passed"]:
+                result = publish_forecast(prepared, gate)
+                verify_result(result)
+                artifact = f"{run_id}-{lease}.csv"
+                _write_artifact(
+                    artifact, "\ufeff" + render_csv(result["rows"], result_keys(), protect=True),
+                )
+                gate_passed = True
+            else:
+                result = blind_only_result(prepared, gate, blind_rows)
+                artifact = f"{run_id}-{lease}-blind.csv"
+                _write_artifact(
+                    artifact, "\ufeff" + render_csv(blind_rows, BLIND_AUDIT_KEYS, protect=True),
+                )
+                gate_passed = False
+            json.dumps(result, ensure_ascii=False, allow_nan=False)
+        except Exception:
+            log.exception("Run %s 盲测评测中断", run_id)
+            if artifact:
+                (ARTIFACTS / artifact).unlink(missing_ok=True)
+            batches.fail_after_open(
+                run_id, lease,
+                "盲测读数已取，评测过程中断。可恢复本计算单，系统将沿用原方案继续评测。",
+            )
+            return
     except Exception:
-        log.exception("Run %s failed", run_id)
-        error = "计算或导出失败。请检查输入并重新提交。"
-    if error:
-        result = None
-    stage = Stage.FAILED.value if error else Stage.SUCCEEDED.value
-    with Session.begin() as db:
-        change = db.execute(update(Run).where(Run.id == run_id, Run.lease == lease, Run.status == Stage.RUNNING.value).values(
-            status=stage, result=result, artifact=artifact if not error else None, error=error, finished_at=utcnow(),
-        ))
-        if change.rowcount:
-            record(db, "worker", f"run_{stage}", run_id)
-    if artifact and (error or not change.rowcount):
-        (ARTIFACTS / artifact).unlink(missing_ok=True)
+        log.exception("Run %s 执行异常", run_id)
+        batches.fail_after_open(
+            run_id, lease, "计算或导出失败，评测中断；可恢复本计算单沿用原方案重试。",
+        )
+        return
+
+    committed = batches.complete_ticket(run_id, lease, result, artifact, gate_passed)
+    if not committed:
+        log.warning("Run %s 完成但租约已失效，清理产物 %s", run_id, artifact)
+        if artifact:
+            (ARTIFACTS / artifact).unlink(missing_ok=True)

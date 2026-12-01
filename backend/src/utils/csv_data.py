@@ -52,8 +52,22 @@ def coerce(value, field, line):
     return 0.0 if number == 0 else number
 
 
+def canonical_payload(rows):
+    # 批次身份只取决于记录内容：按行的规范 JSON 排序，
+    # 因此改文件名、调换行序都不会产生新的观测批次。
+    ordered = sorted(
+        rows,
+        key=lambda row: json.dumps(
+            row, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ),
+    )
+    return json.dumps(
+        ordered, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    )
+
+
 def digest(rows):
-    payload = json.dumps(rows, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    payload = canonical_payload(rows)
     return hashlib.sha256(payload.encode()).hexdigest()
 
 

@@ -26,7 +26,9 @@ def sign(run_id, body, reviewer):
             raise HTTPException(409, "计算成功后才能签审。")
         if lookup(db, run_id) is not None:
             raise HTTPException(409, "此计算单已有交接决定。")
-        valid = {row["sample_id"] for row in run.result["rows"]}
+        if body.decision == Decision.APPROVE.value and run.gate_passed is not True:
+            raise HTTPException(409, "盲测未过线，候选点预测尚未发布，不能签发补测包。")
+        valid = {row["sample_id"] for row in (run.result or {}).get("rows", [])}
         samples = list(dict.fromkeys(body.samples))
         if set(samples) - valid:
             raise HTTPException(422, "签审样本不属于这次计算。")

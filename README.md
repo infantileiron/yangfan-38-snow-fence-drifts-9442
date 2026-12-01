@@ -16,11 +16,14 @@
 
 | 模块 | 接口 |
 |---|---|
-| 导雪栅样线批 | `GET /api/datasets` 查询，`POST /api/datasets` 按内容哈希登记 CSV |
-| 雪深曲面重建 | `POST /api/runs` 提交异步计算，`GET /api/runs/{id}` 读取状态、结果和指标 |
-| 补测坐标预测 | `GET /api/domain/snow-transect-packets/{run_id}` 提供下游结构化数据，`GET /api/runs/{id}/csv` 导出明细 |
+| 导雪栅样线批 | `GET /api/datasets` 查询，`POST /api/datasets` 按内容哈希登记 CSV（改名、调序归并同批） |
+| 拟合方案比选 | `GET /api/schemes` 方案注册表，`POST /api/datasets/{id}/fit-comparison` 仅用拟合样线留线比较，`POST /api/datasets/{id}/schemes` 选定方案 |
+| 盲测批次台账 | `GET /api/datasets/{id}/blind` 查询批次盲测状态机 |
+| 雪深曲面重建 | `POST /api/runs` 提交异步计算（可带 `scheme`），`GET /api/runs/{id}` 读取状态、结果、指标与门槛裁决 |
+| 中断恢复 | `POST /api/runs/{id}/resume`（别名 `/retry`）只续评原计算单、原方案 |
+| 补测坐标预测 | `GET /api/domain/snow-transect-packets/{run_id}` 提供下游结构化数据（仅盲测过线后发布），`GET /api/runs/{id}/csv` 导出明细（未过线时为盲测逐点明细） |
 | 样线补测包 | `POST /api/runs/{id}/review` 复核签发，`GET /api/runs/{id}/handoff.csv` 导出已签发项目 |
-| 审计 | `GET /api/audit` 读取导入、计算、签发、退回记录 |
+| 审计 | `GET /api/audit` 读取导入、方案选定、计算、盲测开读/裁决/释放/恢复、签发、退回记录 |
 
 ## 模型与输入
 
@@ -41,6 +44,32 @@ Matérn 3/2 核以沿栅 19 m、下风 11 m 缩放距离，模型标准化后加
 运行参数 `drift_threshold_cm` 默认 57，范围 20–130。比较模型区间下界、宽度和阈值覆盖，生成实地补测建议。
 
 数据不足或输入口径不成立时，任务返回 `failed` 及诊断信息。演示使用固定种子；可用数据版本 SHA-256、运行参数与依赖版本复现。
+
+## 盲测批次治理：方案比选与一次盲测
+
+怕在同一批观测上反复换方案、挑到「碰巧过线」的盲测成绩，系统把盲测设计成每批观测只有一次的受控机会，台账 `blind_batches` 贯穿受理、开读、裁决与恢复：
+
+1. **批次身份只看内容**：登记时按行内容规范排序后计算 SHA-256（`utils.csv_data.digest`）。改文件名、调换行序的同一批 CSV 会归并到同一数据版本（响应 `created=false`、`id/checksum` 不变），因此不会借改名或调序获得第二次盲测。
+2. **先用拟合样线选定方案**：`GET /api/schemes` 返回注册表中的拟合方案（默认 `mat32-aniso-19-11` 即上文档案规定的各向异性 Matérn 3/2，另有等向 Matérn、Matérn 5/2、RBF、宽尺度对照）。`POST /api/datasets/{id}/fit-comparison` 仅用「实测拟合」样线做留整条样线交叉验证（LOOTO MAE），给出各方案分数与排序，**全程不读取盲测读数**；`POST /api/datasets/{id}/schemes` 由分析员把选定方案写入批次台账。
+3. **再交盲测，方案与计算单绑定**：`POST /api/runs` 请求体可带 `scheme`（兼容 `scheme_key`）；省略时沿用该批次已选定的方案，否则用默认方案。计算单一旦创建，`scheme` 与 `batch_key` 不可更改。
+4. **两份方案并发送审只接一份**：同批次提交由 `batch_key` 唯一约束与行锁裁决。已有在途票（台账 `reserved`/`opened`）时，第二份提交无论是否同方案都得到 `409` 并带活动计算单 id；并发首次插入若遇 InnoDB 死锁（1213）或锁等待（1205），事务自动重试，重试后看到胜者台账并返回干净的 `409`（SQLite 的 `database is locked` 同样重试）。
+5. **没读取盲测读数就失败，可以换方案**：口径校验、留样线以外的拟合建模都在盲测评分之前。此阶段失败的计算单为 `failed` 并附中文诊断，台账从 `reserved` 释放回 `open`、清空活动票、`released_count+1`，之后允许用另一方案重新提交。
+6. **读数已取，中断只能接着评原方案**：执行器在调用盲测评分前先提交 `run.blind_opened_at` 并把台账置为 `opened`（「读数已取」提交点）。此后 worker 崩溃/租约过期由 `claim()` 按同一 `run_id`、同一 `scheme` 回收重跑；分析员也可 `POST /api/runs/{id}/resume`（别名 `/retry`）显式重新排队。恢复接口不接受方案或参数变更；台账 `opened` 期间同批任何新方案送审均为 `409`。
+7. **过线才发布，没过线也能查结果**：门槛裁决（MAE ≤ 中位数基线×0.9 且 95% 覆盖 ≥ 0.5）写入 `run.gate_passed` 与 `result.gate`（含未过线原因）。过线才用全体实测点重建并发布候选点预测，候选包接口、复核签发与 `handoff.csv` 随之开放；未过线时计算单仍为 `succeeded`，`GET /api/runs/{id}` 可查 MAE、基线、覆盖率、门槛与全部盲测逐点明细，`GET /api/runs/{id}/csv` 导出盲测明细，但候选包与签发返回 `409`。评测终结后台账为 `consumed`，该批盲测机会用尽，重复送审/改选均 `409`，结果仍可查询。
+
+台账状态机：`open → reserved → opened → consumed`；读数前失败由 `reserved` 释放回 `open`（可换方案），读数后中断停在 `opened`（只能恢复原单）。`GET /api/datasets/{id}/blind`（别名 `/blind-batch`）可随时查看状态；方案选定、排队、开读、过线/未过线、释放、恢复、签发等事件均写入 `GET /api/audit`。旧库启动时 `migrations.bootstrap.migrate` 会自动补齐新增列与新表。
+
+```bash
+# 以分析员登录后：比较拟合方案 -> 选定 -> 提交一次盲测
+curl -fsS http://127.0.0.1:19527/api/datasets/<dataset_id>/fit-comparison \
+  -H "Authorization: Bearer <token>" -X POST
+curl -fsS http://127.0.0.1:19527/api/datasets/<dataset_id>/schemes \
+  -H "Authorization: Bearer <token>" -H 'Content-Type: application/json' \
+  -d '{"scheme":"mat32-aniso-19-11"}' -X POST
+curl -fsS http://127.0.0.1:19527/api/runs \
+  -H "Authorization: Bearer <token>" -H 'Content-Type: application/json' \
+  -d '{"dataset_id":"<dataset_id>","label":"S09 一次盲测","parameter":57}' -X POST
+```
 
 ## 启动
 
